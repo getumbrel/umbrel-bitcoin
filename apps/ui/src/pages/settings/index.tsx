@@ -59,7 +59,8 @@ import {
 	type SelectedVersion,
 } from '#settings'
 
-import {useSettings, useUpdateSettings, useRestoreDefaults} from '@/hooks/useSettings'
+import {useSettings, useSaveConfig, useRestoreDefaults, type SavedConfig} from '@/hooks/useSettings'
+import {useCustomConfig} from '@/hooks/useCustomConfig'
 import {useBitcoindExitInfo} from '@/hooks/useBitcoindExitInfo'
 import IncompatibleSettingsAlert from './IncompatibleSettingsAlert.js'
 import VersionWarningAlert from './VersionWarningAlert'
@@ -436,6 +437,11 @@ function FieldRenderer({
 	return null
 }
 
+// Custom overrides are compared the way the backend saves them (LF line endings, no trailing whitespace), so that an
+// edit that would not change what is saved does not count as a change
+const normalizeOverrides = (text: string) => text.replace(/\r\n/g, '\n').trimEnd()
+const sameOverrides = (a: string, b: string) => normalizeOverrides(a) === normalizeOverrides(b)
+
 // MAIN COMPONENT
 export default function SettingsCard() {
 	// Tab routing state
@@ -445,7 +451,7 @@ export default function SettingsCard() {
 
 	// Form data state
 	const {data: initialSettings, isLoading} = useSettings()
-	const updateSettings = useUpdateSettings()
+	const saveConfig = useSaveConfig()
 	const restoreDefaults = useRestoreDefaults()
 	// Save dialog controlled state to avoid any double-open edge cases
 	const [isSaveOpen, setIsSaveOpen] = useState(false)
@@ -507,46 +513,118 @@ export default function SettingsCard() {
 
 	const {isDirty, isValid, isSubmitting} = form.formState
 
-	// Disable all inputs when we're loading loading the initial settings or when the form is submitting
-	const isInputsDisabled = isLoading || isSubmitting
+	// Custom bitcoin.conf overrides (Advanced tab). The textarea is not a form field, so we track its text and dirty
+	// state here and save it with the same "Save changes" button as the form.
+	const {
+		data: customConfig,
+		isError: isOverridesError,
+		isFetching: isOverridesFetching,
+		refetch: refetchOverrides,
+	} = useCustomConfig()
+	// The user's unsaved edit of the overrides, or null when there is none and the saved overrides are shown. It is kept
+	// apart from the saved overrides so that re-fetching them never replaces what the user has typed. `base` is the
+	// saved text that the edit started from.
+	const [overridesDraft, setOverridesDraft] = useState<{text: string; base: string} | null>(null)
+	const overrides = overridesDraft?.text ?? customConfig?.lines ?? ''
+
+	// An edit only counts as a change if it differs from the text it started from. One that was undone again must
+	// never be saved, even if the saved overrides have been changed elsewhere since then.
+	const isOverridesDirty =
+		overridesDraft !== null &&
+		customConfig !== undefined &&
+		!sameOverrides(overridesDraft.text, overridesDraft.base) &&
+		!sameOverrides(overridesDraft.text, customConfig.lines)
+
+	// When the saved overrides change, drop an edit that changed nothing so that the new saved overrides are shown. An
+	// edit that matches the new saved overrides is dropped too: it has been saved (e.g., by a save that was written but
+	// reported as failed), and the next edit has to start from it.
+	useEffect(() => {
+		setOverridesDraft((draft) =>
+			draft &&
+			(sameOverrides(draft.text, draft.base) || (customConfig && sameOverrides(draft.text, customConfig.lines)))
+				? null
+				: draft,
+		)
+	}, [customConfig])
+
+	// Re-fetch the saved overrides whenever the Advanced tab is opened, so that an edit starts from what is saved now and
+	// not from what was saved when the settings page was opened
+	useEffect(() => {
+		if (currentTab === 'advanced') refetchOverrides()
+	}, [currentTab, refetchOverrides])
+
+	// Disable all inputs when we're loading the initial settings, when the form is submitting, or while a save or a
+	// restore is in flight (the form is reset to what was saved when it finishes, so an edit made meanwhile would be lost)
+	const isInputsDisabled = isLoading || isSubmitting || saveConfig.isPending || restoreDefaults.isPending
 
 	// These toast refs are used to clear / update the toast later without causing re-renders
 	// This is so we can show a loading toast if restarting bitcoind is taking longer than X seconds, and then update it to a success or error toast without re-rendering
 	const updateToastId = useRef<string | number | null>(null)
 	const updateTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
+	// Set while a save is in flight. A ref because a second submit can arrive before the next render (e.g., a double click)
+	const isSaving = useRef(false)
+
+	// We don't allow saving if neither the form nor the custom overrides are dirty (meaning nothing has changed), if the changed form is invalid or we're still loading its initial settings, if the form is submitting, or if the updated settings are pending
+	// The form only holds back a save when it has changes itself, so the overrides can be saved on their own even if the settings never load
+	// Nothing can be saved while defaults are being restored either, or that save (and its restart) would queue up behind the restore
+	const canSave =
+		(isDirty || isOverridesDirty) &&
+		!(isDirty && (!isValid || isLoading)) &&
+		!isSubmitting &&
+		!saveConfig.isPending &&
+		!restoreDefaults.isPending
+
 	const onUpdateSettings = (data: SettingsSchema) => {
+		// One save at a time, and only if there is something to save
+		if (isSaving.current || !(isDirty || isOverridesDirty)) return
+		isSaving.current = true
+
 		// If the mutation takes longer than 1 second, we show a loading toast
 		updateTimer.current = setTimeout(() => {
 			updateToastId.current = toast.loading('Hang tight, Bitcoin Core is restarting...', {duration: Infinity})
 		}, 1000)
 
-		updateSettings.mutate(data, {
-			onSuccess: () => {
-				clearTimeout(updateTimer.current!)
-				const id = updateToastId.current
-				if (id != null) {
-					toast.success('Settings applied', {id, duration: 4000})
-				} else {
-					toast.success('Settings applied')
-				}
-			},
-			onError: (err) => {
-				clearTimeout(updateTimer.current!)
-				const id = updateToastId.current
-				const msg = err instanceof Error ? err.message : 'Unknown error'
+		// Only what changed is sent, in a single request, so Bitcoin Core restarts once no matter what changed
+		const update = {settings: isDirty ? data : undefined, customOptions: isOverridesDirty ? overrides : undefined}
 
-				if (id != null) {
-					toast.error(`Failed to save: ${msg}`, {id, duration: 4000})
-				} else {
-					toast.error(`Failed to save: ${msg}`)
-				}
-			},
-			onSettled: () => {
+		// The result is handled on the promise and not in callbacks given to mutate(): those are skipped when the user has
+		// left the settings page before the save finishes, which would leave the loading toast up forever
+		saveConfig
+			.mutateAsync(update)
+			.then(
+				(saved: SavedConfig) => {
+					// The overrides are saved, so drop the draft and show what was actually saved (the backend trims them)
+					if (saved.customOptions !== undefined) setOverridesDraft(null)
+
+					clearTimeout(updateTimer.current!)
+					const id = updateToastId.current
+					if (id != null) {
+						toast.success('Settings applied', {id, duration: 4000})
+					} else {
+						toast.success('Settings applied')
+					}
+				},
+				(err) => {
+					clearTimeout(updateTimer.current!)
+					const id = updateToastId.current
+					const msg = err instanceof Error ? err.message : 'Unknown error'
+					// The backend starts its message like this when the changes were saved but Bitcoin Core could not be restarted.
+					// That is not a failed save, so the message is shown as it is. The saved values are re-fetched by useSaveConfig.
+					const text = msg.startsWith('Your changes were saved') ? msg : `Failed to save: ${msg}`
+
+					if (id != null) {
+						toast.error(text, {id, duration: 4000})
+					} else {
+						toast.error(text)
+					}
+				},
+			)
+			.finally(() => {
 				// Clear the toast refs for next time
 				updateToastId.current = null
-			},
-		})
+				isSaving.current = false
+			})
 	}
 
 	const restoreToastId = useRef<string | number | null>(null)
@@ -558,31 +636,34 @@ export default function SettingsCard() {
 			restoreToastId.current = toast.loading('Hang tight, Bitcoin Core is restarting...', {duration: Infinity})
 		}, 1000)
 
-		restoreDefaults.mutate(undefined, {
-			onSuccess: () => {
-				clearTimeout(restoreTimer.current!)
-				const id = restoreToastId.current
-				if (id != null) {
-					toast.success('Defaults restored', {id, duration: 4000})
-				} else {
-					toast.success('Defaults restored')
-				}
-			},
-			onError: (err) => {
-				clearTimeout(restoreTimer.current!)
-				const id = restoreToastId.current
-				const msg = err instanceof Error ? err.message : 'Unknown error'
-				if (id != null) {
-					toast.error(`Failed to restore defaults: ${msg}`, {id, duration: 4000})
-				} else {
-					toast.error(`Failed to restore defaults: ${msg}`)
-				}
-			},
-			onSettled: () => {
+		// Handled on the promise for the same reason as in onUpdateSettings
+		restoreDefaults
+			.mutateAsync()
+			.then(
+				() => {
+					clearTimeout(restoreTimer.current!)
+					const id = restoreToastId.current
+					if (id != null) {
+						toast.success('Defaults restored', {id, duration: 4000})
+					} else {
+						toast.success('Defaults restored')
+					}
+				},
+				(err) => {
+					clearTimeout(restoreTimer.current!)
+					const id = restoreToastId.current
+					const msg = err instanceof Error ? err.message : 'Unknown error'
+					if (id != null) {
+						toast.error(`Failed to restore defaults: ${msg}`, {id, duration: 4000})
+					} else {
+						toast.error(`Failed to restore defaults: ${msg}`)
+					}
+				},
+			)
+			.finally(() => {
 				// Clear the toast refs for next time
 				restoreToastId.current = null
-			},
-		})
+			})
 	}
 
 	// Search state
@@ -619,7 +700,8 @@ export default function SettingsCard() {
 	return (
 		<SettingsDisabledContext.Provider value={isInputsDisabled}>
 			<FormProvider {...form}>
-				<Form onSubmit={onUpdateSettings}>
+				{/* Submitting the form (e.g., pressing Enter in the search input) asks for confirmation like the "Save changes" button does */}
+				<Form onSubmit={() => canSave && setIsSaveOpen(true)}>
 					<Card className='bg-card-gradient backdrop-blur-2xl border-none rounded-3xl py-4'>
 						<GradientBorderFromTop />
 						<CardHeader>
@@ -741,7 +823,19 @@ export default function SettingsCard() {
 														<>
 															{/* TODO: the error log feels a bit clunky being under "Advanced". */}
 															<DangerZoneAlert />
-															<CustomConfigEditor />
+															<CustomConfigEditor
+																value={overrides}
+																onChange={(text) =>
+																	setOverridesDraft((draft) => ({text, base: draft?.base ?? customConfig?.lines ?? ''}))
+																}
+																// Not editable until the saved overrides have loaded (the text could not be saved), while they are re-fetched or could not be re-fetched and there is no edit yet (the edit would start from old text), or while a save is in flight (the text would be replaced by what was saved)
+																disabled={
+																	customConfig === undefined ||
+																	((isOverridesFetching || isOverridesError) && overridesDraft === null) ||
+																	saveConfig.isPending
+																}
+																onRetry={isOverridesError && !isOverridesFetching ? refetchOverrides : undefined}
+															/>
 															<BitcoindErrorLog settingsViewportRef={settingsViewportRef} />
 														</>
 													)}
@@ -762,7 +856,7 @@ export default function SettingsCard() {
 									<Button
 										type='button'
 										// We don't allow restoring defaults if the form is submitting, if the updated settings are pending, or if the restore defaults mutation is pending
-										disabled={isSubmitting || updateSettings.isPending || restoreDefaults.isPending}
+										disabled={isSubmitting || saveConfig.isPending || restoreDefaults.isPending}
 									>
 										Restore Defaults
 									</Button>
@@ -808,18 +902,15 @@ export default function SettingsCard() {
 							</AlertDialog>
 
 							{/* SAVE BUTTON */}
-							<Button
-								type='button'
-								// We don't allow saving if the form is not dirty (meaning it is unchanged), is invalid, if we're still loading initial settings, if the form is submitting, or if the updated settings are pending
-								disabled={!isDirty || !isValid || isLoading || isSubmitting || updateSettings.isPending}
-								onClick={() => setIsSaveOpen(true)}
-							>
+							<Button type='button' disabled={!canSave} onClick={() => setIsSaveOpen(true)}>
 								Save changes
 							</Button>
 							<SaveSettingsDialog
 								open={isSaveOpen}
 								onOpenChange={setIsSaveOpen}
 								onSave={() => {
+									// An unchanged form is not sent, so it skips validation and the overrides can always be saved
+									if (!isDirty) return onUpdateSettings(form.getValues())
 									const submit = form.handleSubmit(onUpdateSettings)
 									submit()
 								}}

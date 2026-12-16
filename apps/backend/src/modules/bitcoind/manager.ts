@@ -1,4 +1,4 @@
-import {spawn, ChildProcessWithoutNullStreams, execFileSync} from 'node:child_process'
+import {spawn, type ChildProcessWithoutNullStreams, execFileSync} from 'node:child_process'
 import {EventEmitter} from 'node:events'
 import {Readable} from 'node:stream'
 import readline from 'node:readline'

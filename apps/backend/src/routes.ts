@@ -69,6 +69,13 @@ export default fp(async (app: FastifyInstance) => {
 	// config routes
 	const configBase = `${BASE}/config`
 
+	// Saves the settings and/or the custom options in one operation, with a single bitcoind restart
+	app.patch(configBase, async (req) => {
+		// Validation is handled in config.updateConfig(). Zod errors become 400 via the global handler.
+		const update = req.body as config.ConfigUpdate
+		return configMutationQueue.add(() => config.updateConfig(update))
+	})
+
 	app.get(`${configBase}/settings`, config.getSettings)
 
 	app.patch(`${configBase}/settings`, async (req) => {

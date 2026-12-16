@@ -3,7 +3,8 @@
 import path from 'node:path'
 import {createHmac, randomBytes} from 'node:crypto'
 import fse from 'fs-extra'
-import {writeWithBackup} from './fs-helpers.js'
+import {z} from 'zod'
+import {writeWithBackup, writeAllWithBackup} from './fs-helpers.js'
 
 import {BITCOIN_DIR, SETTINGS_JSON, UMBREL_BITCOIN_CONF, BITCOIN_CONF} from '../../lib/paths.js'
 import {restart} from '../bitcoind/bitcoind.js'
@@ -325,20 +326,25 @@ function generateConfLines(settings: SettingsSchema): string[] {
 	return lines
 }
 
-// Write out umbrel-bitcoin.conf atomically
-async function writeUmbrelConf(settings: SettingsSchema): Promise<void> {
+// The contents of umbrel-bitcoin.conf for the given settings
+function umbrelConfContents(settings: SettingsSchema): string {
 	const lines = generateConfLines(settings)
 
 	// Ensure a POSIX‐style trailing newline
-	const payload = lines.join('\n') + '\n'
-
-	await writeWithBackup(UMBREL_BITCOIN_CONF, payload)
+	return lines.join('\n') + '\n'
 }
 
-async function ensureIncludeLine() {
+// Write out umbrel-bitcoin.conf atomically
+async function writeUmbrelConf(settings: SettingsSchema): Promise<void> {
+	await writeWithBackup(UMBREL_BITCOIN_CONF, umbrelConfContents(settings))
+}
+
+// The current contents of bitcoin.conf, with our banner and its include line added if they are missing
+async function bitcoinConfWithIncludeLine(): Promise<string> {
 	await fse.ensureFile(BITCOIN_CONF)
 
-	let contents = await fse.readFile(BITCOIN_CONF, 'utf8').catch(() => '')
+	// A failed read is an error. Treating it as an empty file would overwrite the user's custom options with nothing.
+	let contents = await fse.readFile(BITCOIN_CONF, 'utf8')
 
 	// return early if the banner is already present
 	if (!contents.startsWith(BITCOIN_CONF_BANNER)) {
@@ -358,7 +364,11 @@ async function ensureIncludeLine() {
 		})
 		.join('\n')
 
-	await writeWithBackup(BITCOIN_CONF, contents)
+	return contents
+}
+
+async function ensureIncludeLine() {
+	await writeWithBackup(BITCOIN_CONF, await bitcoinConfWithIncludeLine())
 }
 
 // Called at server startup (before launching bitcoind):
@@ -388,8 +398,8 @@ export async function getSettings(): Promise<SettingsSchema> {
 	return cachedSettings
 }
 
-// Update settings.json, umbrel-bitcoin.conf + bitcoin.conf, and restarts bitcoind
-export async function updateSettings(patch: Partial<SettingsSchema>): Promise<SettingsSchema> {
+// Merge a settings patch into the current settings and validate the result. Throws a ZodError if it is invalid.
+async function mergeAndValidateSettings(patch: Partial<SettingsSchema>): Promise<SettingsSchema> {
 	const current = await getSettings()
 
 	// Determine target version (payload wins, fallback to current, then latest)
@@ -406,24 +416,76 @@ export async function updateSettings(patch: Partial<SettingsSchema>): Promise<Se
 	}
 	const filtered = filterSettingsForVersion(mergedWithDefaults as Record<string, unknown>, selectedVersion)
 	const validated = schemaForVersion(selectedVersion).parse(filtered) as SettingsSchema
-	const merged = applyDerivedSettings(validated)
+	return applyDerivedSettings(validated)
+}
 
-	// Save the new settings.json
-	const jsonPayload = JSON.stringify(merged, null, 2) + '\n'
-	await writeWithBackup(SETTINGS_JSON, jsonPayload)
+const configUpdateSchema = z
+	.object({
+		// A patch for settings.json, validated against the settings schema of the selected Bitcoin Core version
+		settings: z.record(z.unknown()).optional(),
+		// The user's custom lines for bitcoin.conf. Any text: comments (#), blank lines, section headers, etc.
+		customOptions: z.string().optional(),
+	})
+	.strict()
 
-	// Write and save the new umbrel-bitcoin.conf, derived from the new settings.json
-	await writeUmbrelConf(merged)
+export type ConfigUpdate = {settings?: Partial<SettingsSchema>; customOptions?: string}
+export type SavedConfig = {settings?: SettingsSchema; customOptions?: string}
 
-	// Ensure bitcoin.conf has "includeconf=umbrel-bitcoin.conf"
-	await ensureIncludeLine()
+// Save new settings and/or new custom options, then restart bitcoind once so the changes take effect.
+// Whatever is left out of the update is left unchanged, and the return value has what was saved for each part given.
+// Everything is validated before anything is written, and the files are written together (see writeAllWithBackup),
+// so invalid settings or a failed write change nothing and do not restart bitcoind.
+export async function updateConfig(update: ConfigUpdate): Promise<SavedConfig> {
+	const {settings: patch, customOptions} = configUpdateSchema.parse(update)
 
-	// Restart bitcoind so changes take effect
-	await restart()
+	const settings = patch && (await mergeAndValidateSettings(patch as Partial<SettingsSchema>))
+	// Normalise line endings and trim trailing whitespace
+	const userLines = customOptions?.replace(/\r\n/g, '\n').trimEnd()
 
-	// Update in‐memory settings cache if we were successful
-	cachedSettings = merged
-	return merged
+	// Nothing to save, so there is no need to restart bitcoind either
+	if (!settings && userLines === undefined) return {}
+
+	const files: {filePath: string; contents: string}[] = []
+
+	// The new umbrel-bitcoin.conf, derived from the new settings
+	if (settings) files.push({filePath: UMBREL_BITCOIN_CONF, contents: umbrelConfContents(settings)})
+
+	if (userLines === undefined) {
+		// Ensure bitcoin.conf has "includeconf=umbrel-bitcoin.conf"
+		files.push({filePath: BITCOIN_CONF, contents: await bitcoinConfWithIncludeLine()})
+	} else {
+		// Overwrite bitcoin.conf with our banner + user-supplied lines
+		const contents = userLines ? `${BITCOIN_CONF_BANNER}\n${userLines}\n` : `${BITCOIN_CONF_BANNER}\n`
+		files.push({filePath: BITCOIN_CONF, contents})
+	}
+
+	// The new settings.json goes last. It is what we report as the saved settings and what umbrel-bitcoin.conf is
+	// regenerated from at startup, so it only changes once the conf files have.
+	if (settings) files.push({filePath: SETTINGS_JSON, contents: JSON.stringify(settings, null, 2) + '\n'})
+
+	await writeAllWithBackup(files)
+
+	// Update the in‐memory settings cache now that the files are written. If the restart below fails, this is still
+	// what is saved and what bitcoind will use the next time it starts.
+	if (settings) cachedSettings = settings
+
+	// Restart bitcoind (once) so changes take effect
+	try {
+		await restart()
+	} catch (error) {
+		// The files are written, so this is not a failed save. The UI looks for the start of this message.
+		const reason = error instanceof Error ? error.message : String(error)
+		throw new Error(`Your changes were saved, but Bitcoin Core failed to restart: ${reason}`, {cause: error})
+	}
+
+	return {settings, customOptions: userLines}
+}
+
+// Update settings.json, umbrel-bitcoin.conf + bitcoin.conf, and restarts bitcoind
+export async function updateSettings(patch: Partial<SettingsSchema>): Promise<SettingsSchema> {
+	// A request without a body has always been treated as an empty patch
+	const {settings} = await updateConfig({settings: patch ?? {}})
+	return settings as SettingsSchema
 }
 
 // Restore defaults for the settings.json and umbrel-bitcoin.conf files.
@@ -473,18 +535,9 @@ export async function getCustomOptions(): Promise<string> {
 	return extra.replace(/^\n/, '').trimEnd()
 }
 
-// Overwrite bitcoin.conf with our banner + user-supplied lines.
+// Overwrite bitcoin.conf with our banner + user-supplied lines, and restarts bitcoind.
 // Accepts any text: comments (#), blank lines, section headers, etc.
 export async function updateCustomOptions(rawText: string): Promise<string> {
-	// Normalise line endings and trim trailing whitespace
-	const userLines = rawText.replace(/\r\n/g, '\n').trimEnd()
-
-	const newContents = userLines ? `${BITCOIN_CONF_BANNER}\n${userLines}\n` : `${BITCOIN_CONF_BANNER}\n`
-
-	await writeWithBackup(BITCOIN_CONF, newContents)
-
-	// Restart bitcoind so the new config is applied
-	await restart()
-
-	return userLines
+	const {customOptions} = await updateConfig({customOptions: rawText})
+	return customOptions as string
 }
