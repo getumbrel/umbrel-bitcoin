@@ -1,4 +1,4 @@
-import {useMemo, useRef} from 'react'
+import {useEffect, useMemo, useRef} from 'react'
 import * as THREE from 'three'
 import {useFrame} from '@react-three/fiber'
 import {useFBO} from '@react-three/drei'
@@ -18,17 +18,19 @@ type TetrisSquare = {
 function packSquares(squares: number[], gridSize: number): TetrisSquare[] {
 	const placedSquares: TetrisSquare[] = []
 
-	// Loop over all coords one by one for a given square size checking if it
-	// can be placed and returning the coords once a position is found
+	// The grid is 20 cells wide, so a row fits in a single bit mask.
+	// Keep the same row-major first fit without scanning all placed squares.
+	const rows = new Uint32Array(gridSize)
 	function findPosition(size: number) {
-		for (let y = 0; y < gridSize; y++) {
-			for (let x = 0; x < gridSize; x++) {
-				const inBounds = x + size <= gridSize && y + size <= gridSize
-				const isAvailable = !placedSquares.some(
-					(square) =>
-						x < square.x + square.size && x + size > square.x && y < square.y + square.size && y + size > square.y,
-				)
-				if (inBounds && isAvailable) return {x, y}
+		const mask = (1 << size) - 1
+		for (let y = 0; y + size <= gridSize; y++) {
+			let occupied = 0
+			for (let row = y; row < y + size; row++) occupied |= rows[row]
+			for (let x = 0; x + size <= gridSize; x++) {
+				const cells = mask << x
+				if (occupied & cells) continue
+				for (let row = y; row < y + size; row++) rows[row] |= cells
+				return {x, y}
 			}
 		}
 	}
@@ -52,7 +54,7 @@ const goldenGradientMaterial = new THREE.ShaderMaterial({
 		varying vec2 vUv;
 		void main() {
 			vUv = uv;
-			gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+			gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0);
 		}
 	`,
 	fragmentShader: `
@@ -233,6 +235,21 @@ const blurMaterialV = new THREE.ShaderMaterial({
 	transparent: true,
 })
 
+// Frees the GPU buffers and programs of every mesh in a scene. The grid and
+// blur meshes are built imperatively rather than in JSX, so R3F never disposes
+// them, and cubes remount every time the user scrolls away from the tip and back.
+// A disposed resource is re-uploaded on its next render, so this is safe to run
+// on a scene that is still in use.
+function disposeMeshes(scene: THREE.Scene) {
+	scene.traverse((object) => {
+		if (object instanceof THREE.Mesh) {
+			if (object instanceof THREE.InstancedMesh) object.dispose()
+			object.geometry.dispose()
+			;(object.material as THREE.Material).dispose()
+		}
+	})
+}
+
 // Component to render the block transactions tetris grid
 export function Transactions({
 	faceSize,
@@ -262,8 +279,11 @@ export function Transactions({
 	const currentBrightness = useRef(0.5)
 	const currentGradientInvert = useRef(0.0)
 
-	// Store material references
-	const squareMaterials = useRef<THREE.ShaderMaterial[]>([])
+	// The grid is static except during hover transitions, so we only run the
+	// three render passes (grid + 2 blur passes) when a uniform is still
+	// easing. Steady state costs nothing — important now that cubes mount and
+	// unmount as the user scrolls the chain.
+	const needsRenderRef = useRef(true)
 
 	// Create render targets for multi-pass blur
 	const renderTarget = useFBO(1024, 1024, {
@@ -283,7 +303,6 @@ export function Transactions({
 	})
 
 	// Create separate scene for render target
-	const rtScene = useMemo(() => new THREE.Scene(), [])
 	const rtCamera = useMemo(() => {
 		const cam = new THREE.OrthographicCamera(-faceSize / 2, faceSize / 2, faceSize / 2, -faceSize / 2, 0.1, 10)
 		cam.position.z = 5
@@ -307,29 +326,25 @@ export function Transactions({
 		return mat
 	}, [])
 
-	// Populate render target scene with tetris squares
-	useMemo(() => {
-		// Clear existing children
-		rtScene.clear()
-		squareMaterials.current = []
-
-		// Add squares to render target scene
-		squares.forEach((square, _index) => {
+	// Each square uses the same shader and hover state. One instanced mesh
+	// draws the whole grid, with a different scale and position per square.
+	const {rtScene, gridMaterial} = useMemo(() => {
+		const rtScene = new THREE.Scene()
+		const gridMaterial = goldenGradientMaterial.clone()
+		const mesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), gridMaterial, squares.length)
+		const transform = new THREE.Matrix4()
+		squares.forEach((square, index) => {
 			const posX = (square.x + square.size / 2) * cellSize - faceSize / 2
 			const posY = faceSize / 2 - (square.y + square.size / 2) * cellSize
 			const squareSize = square.size * cellSize - marginInWorldSpace * 2
 
-			const geometry = new THREE.PlaneGeometry(squareSize, squareSize)
-			const material = goldenGradientMaterial.clone()
-			const mesh = new THREE.Mesh(geometry, material)
-			mesh.position.set(posX, posY, 0)
-
-			// Store material reference
-			squareMaterials.current.push(material)
-
-			rtScene.add(mesh)
+			mesh.setMatrixAt(index, transform.makeScale(squareSize, squareSize, 1).setPosition(posX, posY, 0))
 		})
-	}, [squares, cellSize, faceSize, marginInWorldSpace, rtScene])
+		mesh.instanceMatrix.needsUpdate = true
+		rtScene.add(mesh)
+		needsRenderRef.current = true
+		return {rtScene, gridMaterial}
+	}, [squares, cellSize, faceSize, marginInWorldSpace])
 
 	// Create blur scenes
 	const blurSceneH = useMemo(() => {
@@ -338,6 +353,11 @@ export function Transactions({
 		scene.add(plane)
 		return scene
 	}, [faceSize, blurMaterialHInstance])
+
+	// useFBO disposes the render targets; everything built by hand is freed here
+	useEffect(() => () => disposeMeshes(rtScene), [rtScene])
+	useEffect(() => () => disposeMeshes(blurSceneH), [blurSceneH])
+	useEffect(() => () => blurMaterialVInstance.dispose(), [blurMaterialVInstance])
 
 	// Render to texture before main render
 	useFrame((state, delta) => {
@@ -352,15 +372,20 @@ export function Transactions({
 		currentBrightness.current += (targetBrightness - currentBrightness.current) * easeFactor
 		currentGradientInvert.current += (targetGradientInvert - currentGradientInvert.current) * easeFactor
 
+		// Skip all GPU work once the eased values have settled
+		const settled =
+			Math.abs(targetBlur - currentBlur.current) < 0.01 &&
+			Math.abs(targetBrightness - currentBrightness.current) < 0.005 &&
+			Math.abs(targetGradientInvert - currentGradientInvert.current) < 0.005
+		if (settled && !needsRenderRef.current) return
+		if (settled) needsRenderRef.current = false
+
 		// Update shader uniforms
 		blurMaterialHInstance.uniforms['blurSize'].value = currentBlur.current
 		blurMaterialVInstance.uniforms['blurSize'].value = currentBlur.current
 		blurMaterialVInstance.uniforms['brightness'].value = currentBrightness.current
 
-		// Update gradient inversion for all square materials
-		squareMaterials.current.forEach((material) => {
-			material.uniforms['gradientInvert'].value = currentGradientInvert.current
-		})
+		gridMaterial.uniforms['gradientInvert'].value = currentGradientInvert.current
 
 		// Store current render target
 		const currentRenderTarget = state.gl.getRenderTarget()

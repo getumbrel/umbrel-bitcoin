@@ -8,11 +8,13 @@ export async function syncStatus(): Promise<SyncStatus> {
 		initialblockdownload: boolean
 		blocks: number
 		headers: number
+		pruneheight?: number
 	}>('getblockchaininfo')
 	return {
 		syncProgress: info.verificationprogress,
 		isInitialBlockDownload: info.initialblockdownload,
 		blockHeight: info.blocks,
 		validatedHeaderHeight: info.headers,
+		pruneHeight: info.pruneheight ?? 0,
 	}
 }

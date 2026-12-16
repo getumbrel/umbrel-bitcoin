@@ -73,6 +73,7 @@ export type RawTransaction = {
 // subset of getblock (verbosity 2) that we care about
 export type RawBlock = {
 	hash: string
+	previousblockhash?: string // absent for the genesis block
 	height: number
 	time: number
 	nTx: number
@@ -95,6 +96,13 @@ export type Block = {
 	transactionGrid: {size: number; numberOfBlocks: number}[]
 }
 
+// Sent on /ws/blocks (alongside Block messages) when Core switched to a
+// competing branch: every block from forkHeight up may have been replaced
+export type BlockReorgMessage = {
+	type: 'reorg'
+	forkHeight: number
+}
+
 // TODO: Replace these 2 below with actual types
 export type SummaryResponse = {
 	networkInfo: unknown
@@ -112,6 +120,9 @@ export type SyncStatus = {
 	isInitialBlockDownload: boolean
 	blockHeight: number
 	validatedHeaderHeight: number
+	// Lowest block with full data on disk (0 when the node is unpruned).
+	// The chain UI uses this as the lower bound for scrolling back in history.
+	pruneHeight: number
 }
 
 export type Stats = {

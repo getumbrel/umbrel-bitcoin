@@ -47,7 +47,7 @@ export default fp(async (app: FastifyInstance) => {
 	app.get(`${rpcBase}/peers/count`, peers.peerCount)
 	app.get(`${rpcBase}/peers/locations`, peers.peerLocations)
 
-	app.get<{Querystring: {limit?: number}}>(
+	app.get<{Querystring: {limit?: number; beforeHeight?: number}}>(
 		`${rpcBase}/blocks`,
 		{
 			schema: {
@@ -55,11 +55,18 @@ export default fp(async (app: FastifyInstance) => {
 					type: 'object',
 					properties: {
 						limit: {type: 'integer', minimum: 1, maximum: blocks.MAX_BLOCKS_LIMIT},
+						// Returns the page of blocks strictly below this height (the chain UI
+						// scrolls back through history with it)
+						beforeHeight: {type: 'integer', minimum: 0},
 					},
 				},
 			},
 		},
-		(req) => blocks.list(req.query.limit),
+		(req) => {
+			const {limit, beforeHeight} = req.query
+			if (beforeHeight !== undefined) return blocks.listPage(beforeHeight, limit)
+			return blocks.list(limit)
+		},
 	)
 
 	// connect routes

@@ -1,8 +1,10 @@
-import {useState, useEffect} from 'react'
+import {useRef, useEffect} from 'react'
 
-// Hook to track global mouse position
-export function useGlobalMouse() {
-	const [mouse, setMouse] = useState({x: 0, y: 0})
+// Global mouse position as a ref (normalized -1..1).
+// Ref-based on purpose: the cubes read it inside useFrame every frame, and
+// state-based tracking would re-render the whole chain on every mousemove.
+export function useGlobalMouseRef() {
+	const mouse = useRef({x: 0, y: 0})
 
 	useEffect(() => {
 		const handleMouseMove = (event: MouseEvent) => {
@@ -12,15 +14,18 @@ export function useGlobalMouse() {
 				event.clientY >= 0 &&
 				event.clientY <= window.innerHeight
 			) {
-				const x = (event.clientX / window.innerWidth) * 2 - 1
-				const y = -(event.clientY / window.innerHeight) * 2 + 1
-				setMouse({x, y})
+				mouse.current.x = (event.clientX / window.innerWidth) * 2 - 1
+				mouse.current.y = -(event.clientY / window.innerHeight) * 2 + 1
 			} else {
-				setMouse({x: 0, y: 0})
+				mouse.current.x = 0
+				mouse.current.y = 0
 			}
 		}
 
-		const handleMouseLeave = () => setMouse({x: 0, y: 0})
+		const handleMouseLeave = () => {
+			mouse.current.x = 0
+			mouse.current.y = 0
+		}
 
 		document.addEventListener('mousemove', handleMouseMove)
 		document.addEventListener('mouseleave', handleMouseLeave)
