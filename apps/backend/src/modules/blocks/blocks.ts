@@ -34,6 +34,7 @@ import {rpcClient} from '../bitcoind/rpc-client.js'
 import {bitcoind} from '../bitcoind/bitcoind.js'
 import {blockStream} from './zmq-subscriber.js'
 import {dropReorgedBlocks} from './reorg.js'
+import {createGridLoader, transactionGrid} from './transaction-grid.js'
 
 import type {Block, BlockReorgMessage, RawBlock, RawTransaction} from '#types'
 
@@ -57,38 +58,6 @@ function computeFeeRatePercentiles(txs: RawTransaction[]): {p10: number; p50: nu
 
 	const pick = (p: number) => feeRates[Math.min(Math.floor((p / 100) * feeRates.length), feeRates.length - 1)]
 	return {p10: pick(10), p50: pick(50), p90: pick(90)}
-}
-
-function transactionGrid(transactions: RawTransaction[], gridSize: number) {
-	const TOTAL_BLOCK_SIZE = 4_000_000
-
-	const squareSizes = Array.from({length: gridSize}, (_, i) => i + 1).map((size) => ({
-		size,
-		totalWeight: 0,
-		numberOfBlocks: 0,
-	}))
-
-	for (const transaction of transactions) {
-		const txPercentageOfBlock = transaction.weight / TOTAL_BLOCK_SIZE
-		for (const chunk of squareSizes) {
-			const chunkPercentageOfGrid = Math.pow(chunk.size / gridSize, 2)
-			if (txPercentageOfBlock < chunkPercentageOfGrid) {
-				chunk.totalWeight += transaction.weight
-				break
-			}
-		}
-	}
-
-	for (const chunk of squareSizes) {
-		const chunkPercentageOfGrid = Math.pow(chunk.size / gridSize, 2)
-		const chunkPercentageOfBlock = chunk.totalWeight / TOTAL_BLOCK_SIZE
-		const numberOfBlocks = Math.round(chunkPercentageOfBlock / chunkPercentageOfGrid)
-		chunk.numberOfBlocks = numberOfBlocks
-	}
-
-	return squareSizes
-		.filter((chunk) => chunk.numberOfBlocks > 0)
-		.map(({size, numberOfBlocks}) => ({size, numberOfBlocks}))
 }
 
 // --- Block constructors ---
@@ -137,7 +106,7 @@ function rawToBlock(raw: RawBlock): Block {
 		subsidySat: computeSubsidy(raw.height),
 		feesSat,
 		feeRates: computeFeeRatePercentiles(raw.tx),
-		transactionGrid: transactionGrid(raw.tx, 20),
+		transactionGrid: transactionGrid(raw.tx.map((tx) => tx.weight)),
 	}
 }
 
@@ -189,6 +158,9 @@ async function getBlockFull(height: number): Promise<Block> {
 // --- History reads (scrollable chain) ---
 // Served from a separate LRU so deep scrolling can't evict the hot tip cache.
 // Uses getblockstats only — cheap enough to page through on low-power hardware.
+
+// Grid requests are independent of the history pages and the live tip cache.
+export const getBlockGrid = createGridLoader((hash) => rpcClient.command<string>('getblock', hash, 0))
 
 const HISTORY_CACHE_DEPTH = 2000
 const HISTORY_PAGE_LIMIT = 50

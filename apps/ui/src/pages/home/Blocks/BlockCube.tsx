@@ -33,6 +33,7 @@ export interface BlockCubeProps {
 	isFlow: boolean
 	label?: number // height label stamped on a flow cube when it spawned
 	block?: Block
+	loading?: boolean
 	entering: boolean // run the spin-in/validate/flip choreography (new tip block)
 	introIndex: number // >= 0: staggered appear when the synced chain first shows; -1: none
 	track: MutableRefObject<TrackState>
@@ -46,6 +47,7 @@ export function BlockCube({
 	isFlow,
 	label,
 	block,
+	loading = false,
 	entering,
 	introIndex,
 	track,
@@ -69,7 +71,8 @@ export function BlockCube({
 	const opacityRef = useRef(1)
 	const rotationRef = useRef({x: 0, y: 0, z: 0})
 	const materialBlendRef = useRef(0)
-	const liquidOpacityRef = useRef(0)
+	const loadingPlaneRef = useRef<THREE.Mesh>(null!)
+	const loadingProgressRef = useRef(0)
 
 	const [displaySubPhase, setDisplaySubPhase] = useState<EnteringSubPhase>(entering ? 'spinning-in' : 'complete')
 
@@ -244,10 +247,18 @@ export function BlockCube({
 			}
 		}
 
-		// Fade the cube faces and front content together (entrance/intro).
-		// Only when opacity actually moved — in steady state this skips the
-		// subtree traversal entirely.
-		if (Math.abs(opacityRef.current - appliedOpacityRef.current) > 0.001) {
+		// Crossfade only the placeholder and the final grid texture. Labels
+		// stay readable and the expensive grid render passes stay idle.
+		const previous = loadingProgressRef.current
+		const showingLoader = isFlow || loading
+		const step = reducedMotion ? 1 : delta / (isFlow ? 0.3 : 0.18)
+		const progress = showingLoader ? Math.min(previous + step, 1) : Math.max(previous - step, 0)
+		loadingProgressRef.current = progress
+		if (loadingPlaneRef.current) loadingPlaneRef.current.visible = progress > 0
+
+		// Skip the traversal once the intro and the grid fade have settled.
+		const revealingGrid = !showingLoader && progress !== previous
+		if (revealingGrid || Math.abs(opacityRef.current - appliedOpacityRef.current) > 0.001) {
 			appliedOpacityRef.current = opacityRef.current
 
 			if (meshRef.current) {
@@ -268,7 +279,7 @@ export function BlockCube({
 							material.opacity = opacityRef.current
 						}
 						if (material.uniforms?.opacity) {
-							material.uniforms.opacity.value = opacityRef.current
+							material.uniforms.opacity.value = opacityRef.current * (1 - progress)
 						}
 					}
 				})
@@ -292,11 +303,10 @@ export function BlockCube({
 					liquidMaterial.uniforms['uOpacity'].value = Math.max(liquidMaterial.uniforms['uOpacity'].value - delta * 2, 0)
 				}
 			}
-		} else if (isFlow || !block) {
+		} else if (progress > 0) {
 			// Syncing train face, or a placeholder while history data loads
 			const target = isFlow ? CHAIN_CONFIG.LOADING_LIQUID_OPACITY : CHAIN_CONFIG.PLACEHOLDER_LIQUID_OPACITY
-			liquidOpacityRef.current = Math.min(liquidOpacityRef.current + delta * 2, target)
-			liquidMaterial.uniforms['uOpacity'].value = liquidOpacityRef.current * opacityRef.current
+			liquidMaterial.uniforms['uOpacity'].value = target * progress * opacityRef.current
 			liquidMaterial.uniforms['uColorProgress'].value = 0
 		} else {
 			liquidMaterial.uniforms['uOpacity'].value = 0
@@ -306,7 +316,6 @@ export function BlockCube({
 
 	const showBackFace = runsEntrance && displaySubPhase !== 'complete'
 	const showFront = block !== undefined
-	const showLoadingFace = !showFront
 
 	return (
 		<group ref={groupRef} onPointerEnter={() => setIsHovered(true)} onPointerLeave={() => setIsHovered(false)}>
@@ -328,9 +337,14 @@ export function BlockCube({
 						<meshStandardMaterial color='#000' transparent opacity={0.8} />
 					</mesh>
 
-					{/* Transaction tetris grid — only for blocks with full data (recent/live blocks) */}
 					{block.transactionGrid.length > 0 && (
-						<Transactions faceSize={FACE_SIZE} planeZ={CHAIN_CONFIG.PLANE_Z} isHovered={isHovered} block={block} />
+						<Transactions
+							faceSize={FACE_SIZE}
+							planeZ={CHAIN_CONFIG.PLANE_Z}
+							isHovered={isHovered}
+							animateIn={runsEntrance || runsIntro}
+							block={block}
+						/>
 					)}
 
 					<Text
@@ -407,17 +421,19 @@ export function BlockCube({
 				</group>
 			)}
 
-			{/* Loading face: syncing train cars and history placeholders */}
-			{showLoadingFace && (
+			{/* Keep the same animation when labels arrive ahead of the grid. */}
+			{!showBackFace && (
+				<mesh ref={loadingPlaneRef} position={[0, 0, CHAIN_CONFIG.PLANE_Z + 0.015]}>
+					<planeGeometry args={[FACE_SIZE * 0.9, FACE_SIZE * 0.9]} />
+					<primitive object={liquidMaterial} attach='material' />
+				</mesh>
+			)}
+
+			{!showFront && (
 				<>
 					<mesh position={[0, 0, CHAIN_CONFIG.PLANE_Z]}>
 						<planeGeometry args={[FACE_SIZE, FACE_SIZE]} />
 						<meshStandardMaterial color='#000' transparent opacity={0.8} />
-					</mesh>
-
-					<mesh position={[0, 0, CHAIN_CONFIG.PLANE_Z + 0.03]}>
-						<planeGeometry args={[FACE_SIZE * 0.9, FACE_SIZE * 0.9]} />
-						<primitive object={liquidMaterial} attach='material' />
 					</mesh>
 
 					{label !== undefined && (

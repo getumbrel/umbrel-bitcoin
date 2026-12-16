@@ -69,6 +69,16 @@ export default fp(async (app: FastifyInstance) => {
 		},
 	)
 
+	app.get<{Params: {hash: string}}>(
+		`${rpcBase}/blocks/:hash/grid`,
+		{
+			schema: {
+				params: {type: 'object', required: ['hash'], properties: {hash: {type: 'string', pattern: '^[0-9a-f]{64}$'}}},
+			},
+		},
+		(req, reply) => blocks.getBlockGrid(req.params.hash, () => reply.raw.destroyed),
+	)
+
 	// connect routes
 	const connectBase = `${BASE}/connect`
 	app.get(`${connectBase}/details`, connect.getConnectionDetails)

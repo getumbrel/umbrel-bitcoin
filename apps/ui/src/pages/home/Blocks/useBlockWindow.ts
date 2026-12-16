@@ -36,8 +36,8 @@ const CATCH_UP_REFRESH_MS = 5000
 // successful response always covers its full clamped range — there are no
 // silent interior holes to detect here.
 //
-// Returns a Map<height, Block> covering the requested window (plus one page of
-// older blocks as prefetch, since users scroll back through history).
+// Returns blocks in the requested window (plus one older page as prefetch)
+// and any failed pages so their placeholders can stop animating.
 export function useBlockWindow({
 	start,
 	end,
@@ -61,7 +61,7 @@ export function useBlockWindow({
 		return out
 	}, [start, end, minHeight, enabled])
 
-	const blocks = useQueries({
+	const {blocks, failedPages} = useQueries({
 		queries: pages.map((p) => ({
 			queryKey: blockPageKey(p),
 			queryFn: () => api<Block[]>(`/rpc/blocks?limit=${PAGE}&beforeHeight=${p + PAGE}`),
@@ -81,7 +81,10 @@ export function useBlockWindow({
 		// Combine to a flat array (not a Map): arrays of cached Block references
 		// are structurally shared by React Query, so the reference stays stable
 		// across renders unless the data actually changed.
-		combine: (results) => results.flatMap((result) => result.data ?? []),
+		combine: (results) => ({
+			blocks: results.flatMap((result) => result.data ?? []),
+			failedPages: results.flatMap((result, i) => (result.isError && !result.isFetching ? [pages[i]] : [])),
+		}),
 	})
 
 	// Pages on screen that fall behind the polled height (see
@@ -101,9 +104,63 @@ export function useBlockWindow({
 		return () => clearTimeout(timer)
 	}, [qc, pages, tipHeight, blocks])
 
-	return useMemo(() => {
+	const pageMap = useMemo(() => {
 		const map = new Map<number, Block>()
 		for (const block of blocks) map.set(block.height, block)
 		return map
 	}, [blocks])
+	return {pageMap, pageFailed: (height: number) => failedPages.includes(blockPageStart(height))}
+}
+
+// Grids are independent of the prefetched pages. A hash key makes late results
+// harmless after a reorg. When a block scrolls away, React Query aborts its fetch.
+export function useBlockGrids({
+	blocks,
+	start,
+	end,
+	enabled,
+}: {
+	blocks: Map<number, Block>
+	start: number
+	end: number
+	enabled: boolean
+}) {
+	const missing: Block[] = []
+	for (let height = start; height <= end; height++) {
+		const block = blocks.get(height)
+		if (block && !block.transactionGrid.length) missing.push(block)
+	}
+
+	const grids = useQueries({
+		queries: missing.map(({hash}) => ({
+			queryKey: ['rpc', 'block-grid', hash],
+			queryFn: ({signal}: {signal: AbortSignal}) =>
+				api<Pick<Block, 'transactionGrid' | 'size'>>(`/rpc/blocks/${hash}/grid`, {signal}),
+			enabled,
+			staleTime: Infinity,
+			gcTime: 60_000,
+			retry: 1,
+		})),
+	})
+
+	const blocksWithGrids = new Map(blocks)
+	const loadingGrids = new Set<number>()
+	for (const [i, block] of missing.entries()) {
+		const {data, isFetching} = grids[i]
+		if (data) blocksWithGrids.set(block.height, {...block, ...data})
+		else if (isFetching) loadingGrids.add(block.height)
+	}
+
+	// The cubes just outside the viewport are still mounted. Keep their
+	// rendered grids on a small reversal without starting offscreen queries.
+	const previous = useRef<Map<number, Block>>(null)
+	for (const height of [start - 1, end + 1]) {
+		const block = previous.current?.get(height)
+		if (block?.transactionGrid.length && block.hash === blocks.get(height)?.hash) blocksWithGrids.set(height, block)
+	}
+	useEffect(() => {
+		previous.current = blocksWithGrids
+	})
+
+	return {blocksWithGrids, loadingGrids}
 }

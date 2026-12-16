@@ -1,6 +1,6 @@
 const API_PREFIX = '/api'
 
-type ApiOpts = {method?: string; body?: unknown}
+type ApiOpts = {method?: string; body?: unknown; signal?: AbortSignal}
 
 export async function api<T>(path: string, opts: ApiOpts = {}): Promise<T> {
 	const {method = 'GET', body} = opts
@@ -8,6 +8,7 @@ export async function api<T>(path: string, opts: ApiOpts = {}): Promise<T> {
 	try {
 		const response = await fetch(`${API_PREFIX}${path}`, {
 			method,
+			signal: opts.signal,
 			headers: {'Content-Type': 'application/json'},
 			body: body === undefined ? undefined : JSON.stringify(body),
 		})

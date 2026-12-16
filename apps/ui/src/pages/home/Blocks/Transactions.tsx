@@ -255,28 +255,36 @@ export function Transactions({
 	faceSize,
 	planeZ,
 	isHovered = false,
+	animateIn,
 	block,
 }: {
 	faceSize: number
 	planeZ: number
 	isHovered?: boolean
+	animateIn: boolean
 	block: Block
 }) {
 	const squares = useMemo(() => {
 		const squares = []
-		for (const gridEntry of block?.transactionGrid ?? []) {
+		for (const gridEntry of block.transactionGrid) {
 			for (let i = 0; i < gridEntry.numberOfBlocks; i++) squares.push(gridEntry.size)
 		}
 
 		return packSquares(squares, GRID_SIZE)
-	}, [block])
+	}, [block.transactionGrid])
 
 	const cellSize = faceSize / GRID_SIZE
 	const margin = 2 // 2px margin in screen space
 	const marginInWorldSpace = margin * 0.001 // Convert to world space units
 
-	const currentBlur = useRef(6.0)
-	const currentBrightness = useRef(0.5)
+	// Normal blur washes out isolated 1×1 cells. A single large transaction
+	// still occupies many cells and should get the same blur as a full grid.
+	const tinyCellsOnly = squares.length < GRID_SIZE && squares.every(({size}) => size === 1)
+	const restingBlur = tinyCellsOnly ? 1 : 10
+	// History starts at rest so a newly loaded grid only needs one render
+	// until hover. Keep the fade for the intro and for newly mined blocks.
+	const currentBlur = useRef(animateIn ? 6 : restingBlur)
+	const currentBrightness = useRef(animateIn ? 0.5 : 1)
 	const currentGradientInvert = useRef(0.0)
 
 	// The grid is static except during hover transitions, so we only run the
@@ -362,8 +370,8 @@ export function Transactions({
 	// Render to texture before main render
 	useFrame((state, delta) => {
 		// Smooth transitions
-		const targetBlur = isHovered ? 3.0 : 10
-		const targetBrightness = isHovered ? 1 : 1
+		const targetBlur = isHovered ? Math.min(3, restingBlur) : restingBlur
+		const targetBrightness = 1
 		const targetGradientInvert = isHovered ? 1.0 : 0.0
 
 		// Ease the values

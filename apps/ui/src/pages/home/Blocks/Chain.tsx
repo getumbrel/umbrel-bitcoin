@@ -9,7 +9,7 @@ import {syncStage} from '@/lib/sync-progress'
 import {BlockCube} from './BlockCube'
 import {useGlobalMouseRef} from './useGlobalMouse'
 import {useSyncRate} from './useSyncRate'
-import {useBlockWindow} from './useBlockWindow'
+import {useBlockGrids, useBlockWindow} from './useBlockWindow'
 import {useChainDrag} from './useChainDrag'
 import {CHAIN_CONFIG, SPACING, ENTRANCE_TOTAL_SECONDS, INTRO_TOTAL_SECONDS} from './chain.config'
 
@@ -21,6 +21,8 @@ interface ChainProps {
 	controls: MutableRefObject<ChainControls>
 	onUiState: (ui: ChainUiState) => void
 }
+
+const TIP_BLOCKS = 5
 
 type VisibleWindow = {kind: 'flow' | 'blocks'; start: number; end: number}
 
@@ -44,7 +46,7 @@ export function Chain({containerRef, controls, onUiState}: ChainProps) {
 	const {data: syncStatus} = useSyncStatus()
 	const stage = syncStage(syncStatus)
 	const synced = stage === 'synced'
-	const {data: tipBlocks = []} = useBlocks({limit: 5, stage})
+	const {data: tipBlocks = [], isFetching: fetchingTip} = useBlocks({limit: TIP_BLOCKS, stage})
 	const rateRef = useSyncRate(syncStatus)
 
 	// The WebSocket delivers new blocks instantly while the sync poll can be
@@ -93,7 +95,7 @@ export function Chain({containerRef, controls, onUiState}: ChainProps) {
 	const windowRef = useRef(visibleWindow)
 	windowRef.current = visibleWindow
 	const lastWindowChangeRef = useRef(0)
-	const [fetchWindow, setFetchWindow] = useState({start: 0, end: -1})
+	const [fetchWindow, setFetchWindow] = useState({start: 0, end: -1, gridStart: 0, gridEnd: -1})
 	const fetchWindowRef = useRef(fetchWindow)
 	fetchWindowRef.current = fetchWindow
 
@@ -231,7 +233,7 @@ export function Chain({containerRef, controls, onUiState}: ChainProps) {
 	}, [controls, bounds])
 
 	// --- History data for the visible window (settle-gated) ---
-	const pageMap = useBlockWindow({
+	const {pageMap, pageFailed} = useBlockWindow({
 		start: fetchWindow.start,
 		end: fetchWindow.end,
 		minHeight,
@@ -245,6 +247,16 @@ export function Chain({containerRef, controls, onUiState}: ChainProps) {
 		for (const block of tipBlocks) map.set(block.height, block)
 		return map
 	}, [pageMap, tipBlocks])
+
+	// Keep grids on overlapping cubes during a scroll, but start no new reads
+	// until the view settles. The latest five already come with full data.
+	const settled = synced && visibleWindow.start === fetchWindow.start && visibleWindow.end === fetchWindow.end
+	const {blocksWithGrids, loadingGrids} = useBlockGrids({
+		blocks: blocksByHeight,
+		start: Math.max(visibleWindow.start, fetchWindow.gridStart, minHeight),
+		end: Math.min(visibleWindow.end, fetchWindow.gridEnd, fetchingTip ? tipHeight - TIP_BLOCKS : tipHeight),
+		enabled: settled,
+	})
 
 	// --- Frame loop: advance the track, maintain the window ---
 	useFrame((_, rawDelta) => {
@@ -434,8 +446,16 @@ export function Chain({containerRef, controls, onUiState}: ChainProps) {
 			const notFlinging = t.dragging || Math.abs(t.vel) < CHAIN_CONFIG.MAX_FETCH_VELOCITY
 			const settled = now - lastWindowChangeRef.current > CHAIN_CONFIG.FETCH_SETTLE_SECONDS
 			const fw = fetchWindowRef.current
-			if (notFlinging && settled && (fw.start !== start || fw.end !== end)) {
-				setFetchWindow({start, end})
+			if (notFlinging && settled) {
+				// Exclude the mount buffer and the slivers under the edge fades.
+				// A block qualifies when its centre is in the viewport.
+				// During the spring back to the tip, use its final position.
+				const pos = t.mode === 'tip' ? b.max : t.pos
+				const gridStart = Math.ceil(pos - (l.halfWidth - l.xAnchor) / SPACING)
+				const gridEnd = Math.floor(pos + (l.halfWidth + l.xAnchor) / SPACING)
+				if (fw.start !== start || fw.end !== end || fw.gridStart !== gridStart || fw.gridEnd !== gridEnd) {
+					setFetchWindow({start, end, gridStart, gridEnd})
+				}
 			}
 		}
 
@@ -497,12 +517,19 @@ export function Chain({containerRef, controls, onUiState}: ChainProps) {
 					/>,
 				)
 			} else {
+				const block = blocksWithGrids.get(i)
+				// A prefetched page can supply labels before we even request the grid.
+				const waitingForTip = fetchingTip && i > tipHeight - TIP_BLOCKS
+				const loading =
+					!block?.transactionGrid.length &&
+					(!settled || waitingForTip || (block ? loadingGrids.has(i) : !pageFailed(i)))
 				cubes.push(
 					<BlockCube
 						key={i}
 						chainX={i}
 						isFlow={false}
-						block={blocksByHeight.get(i)}
+						block={block}
+						loading={loading}
 						entering={enteringHeights.has(i)}
 						// Stagger only the handful of cubes near the tip during the intro
 						introIndex={intro && intro.end - i >= 0 && intro.end - i <= CHAIN_CONFIG.INTRO_COUNT ? intro.end - i : -1}
