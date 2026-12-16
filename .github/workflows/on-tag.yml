@@ -12,24 +12,18 @@ jobs:
       contents: read
       packages: write
     steps:
-      - name: Set VERSION and TAG
-        run: |
-          echo "TAG=${GITHUB_REF#refs/*/}" >> $GITHUB_ENV
-          echo "VERSION=${GITHUB_REF#refs/*/v}" >> $GITHUB_ENV
+      - name: Set TAG
+        run: echo "TAG=${GITHUB_REF#refs/*/}" >> $GITHUB_ENV
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # arm64 is built under QEMU. Install a pinned QEMU rather than relying on whatever the runner image ships.
+      - name: Set up QEMU
+        run: docker run --privileged --rm tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install amd64,arm64
 
       - name: Login to GitHub Container Registry
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.repository_owner }}" --password-stdin
 
-      - name: Setup Docker buildx
-        run: docker buildx create --use
-
-      - name: Run Docker buildx
-        run: |
-          docker buildx build \
-            --platform linux/amd64,linux/arm64 \
-            --file apps/backend/Dockerfile \
-            --build-arg "VERSION=${VERSION}" \
-            --tag "ghcr.io/${GITHUB_REPOSITORY}:${TAG}" \
-            --push .
+      # Reproducible build, see scripts/build-image.sh for how to verify a published image
+      - name: Build and push
+        run: scripts/build-image.sh "type=registry,name=ghcr.io/${GITHUB_REPOSITORY}:${TAG}"

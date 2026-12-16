@@ -1,0 +1,56 @@
+name: Reproducibility
+
+# Build the image from scratch on an amd64 and an arm64 runner and check both produce the same digests. If they
+# differ, something in the build stopped being reproducible. See scripts/build-image.sh.
+#
+# Runs on every commit to master. Run it manually from the Actions tab to check another branch.
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build on ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # Each runner builds its own architecture natively and the other one under QEMU. Install a pinned QEMU
+      # rather than relying on whatever the runner image ships.
+      - name: Set up QEMU
+        run: docker run --privileged --rm tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install amd64,arm64
+
+      - name: Build
+        run: scripts/build-image.sh type=oci,dest=image.tar
+
+      - name: Record digests
+        run: |
+          index="$(tar -xOf image.tar index.json | jq -r '.manifests[0].digest')"
+          {
+            echo "index: ${index}"
+            tar -xOf image.tar "blobs/sha256/${index#sha256:}" | jq -r '.manifests[] | "\(.platform.architecture): \(.digest)"'
+          } | tee digests.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.runner }}
+          path: digests.txt
+
+  compare:
+    name: Compare digests
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digests-*
+
+      - name: Compare
+        run: diff digests-ubuntu-24.04/digests.txt digests-ubuntu-24.04-arm/digests.txt

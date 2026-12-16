@@ -82,8 +82,12 @@ RUN mkdir -p /opt/bitcoind/v29.2 \
 ##########################################################
 # Dependencies layer — install every workspace deps
 # Functions as a shared cache for dev & app-builder stages
+#
+# Runs on the builder's native platform. The build output (compiled backend, UI bundle, libs) is plain JavaScript
+# that's identical whichever architecture builds it, and building natively avoids running esbuild's Go binary
+# under QEMU, which crashes (`fatal error: lfstack.push`) when building amd64 on an arm64 host.
 ##########################################################
-FROM node:24.22.3-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 AS deps
+FROM --platform=$BUILDPLATFORM node:24.22.3-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 AS deps
 WORKDIR /repo
 
 # Copy only dependency manifests to keep this layer cache-friendly
@@ -183,8 +187,10 @@ WORKDIR /app
 COPY package*.json ./
 COPY apps/backend/package*.json apps/backend/
 # npm is only needed to install dependencies; remove it from the production image to reduce runtime attack surface.
+# npm also leaves a V8 compile cache in /tmp/node-compile-cache whose contents differ on every build, so remove it to
+# keep this layer reproducible.
 RUN npm ci --omit=dev --install-strategy=hoisted --ignore-scripts \
- && rm -rf /root/.npm /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
+ && rm -rf /root/.npm /tmp/node-compile-cache /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 
 # Backend JS bundle
 COPY --from=app-builder /repo/apps/backend/dist ./dist
