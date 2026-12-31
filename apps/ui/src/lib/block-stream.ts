@@ -1,4 +1,4 @@
-import type {QueryClient} from '@tanstack/react-query'
+import type {QueryClient, QueryFilters} from '@tanstack/react-query'
 import type {Block, BlockReorgMessage} from '#types'
 
 // History block pages: the query-key contract shared by useBlockWindow
@@ -70,8 +70,14 @@ export function blockStreamHandlers(qc: QueryClient) {
 				if ('type' in message) {
 					if (message.type !== 'reorg' || !Number.isInteger(message.forkHeight)) return
 					const {forkHeight} = message
-					void qc.invalidateQueries({queryKey: ['rpc', 'blocks']})
-					void qc.invalidateQueries({
+					// Invalidation alone reuses an in-flight initial request. Its
+					// response could cache the old branch as fresh indefinitely.
+					const refresh = (filters: QueryFilters) => {
+						void qc.cancelQueries(filters)
+						void qc.invalidateQueries(filters)
+					}
+					refresh({queryKey: ['rpc', 'blocks']})
+					refresh({
 						queryKey: blockPagesKey,
 						predicate: (query) => Number(query.queryKey[2]) + BLOCK_PAGE_SIZE > forkHeight,
 					})
