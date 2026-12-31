@@ -122,6 +122,33 @@ test('a reorg refreshes tip lists and history pages from the fork up, without re
 	assert.deepEqual(qc.getQueryData(tip), [block(29), block(30)])
 })
 
+test('a reorg supersedes initial fetches for the tip and affected pages only', async (t) => {
+	const {qc, handlers} = fixture(t)
+	const tip = ['rpc', 'blocks', 5]
+	const fork = blockPageKey(blockPageStart(30))
+	const below = blockPageKey(blockPageStart(10))
+	const old = Promise.withResolvers()
+	const replacement = {...block(30), hash: 'replacement'}
+	let response = old.promise
+	watch(t, qc, tip, () => response)
+	watch(t, qc, fork, () => response)
+	const fetchBelow = t.mock.fn(async () => {
+		await old.promise
+		return [block(10)]
+	})
+	watch(t, qc, below, fetchBelow)
+
+	response = Promise.resolve([replacement])
+	handlers.onMessage({data: JSON.stringify({type: 'reorg', forkHeight: 30})})
+	await flush()
+	old.resolve([block(30)])
+	await flush()
+	assert.deepEqual(qc.getQueryData(fork), [replacement])
+	assert.deepEqual(qc.getQueryData(tip), [replacement])
+	assert.deepEqual(qc.getQueryData(below), [block(10)])
+	assert.equal(fetchBelow.mock.callCount(), 1)
+})
+
 test('malformed reorg messages are ignored', async (t) => {
 	const {qc, handlers} = fixture(t)
 	const key = ['rpc', 'blocks', 5]
